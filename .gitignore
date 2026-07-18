@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*.log
+*.pid
+
+# Local experiment outputs and model artifacts should stay under /data/ptf.
+checkpoints/
+tool_l2p_runs/
+*_runs/
+*_artifacts/
+metrics.json
+metrics_seed*.json
+training_history.json
+classifier_stats.json
+prompt_usage.json
+time_breakdown.json
+data_audit.json
+smoke_test.json
+selection_cache_stats.json
+completion_audit*.json
+*.pt
+*.pth
+*.bin
+*.safetensors

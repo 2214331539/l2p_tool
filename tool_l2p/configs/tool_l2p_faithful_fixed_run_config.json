@@ -1,0 +1,168 @@
+{
+  "method_name": "Tool-L2P-Faithful",
+  "protocol_revision": "global_visible_ce_fix_2026-07-17__reuse_base_train_task1_task3",
+  "run_prefix": "tool_l2p_faithful_global_visible_seed42",
+  "toolhcl_root": "/home/PTF/ScienceSpace/ToolHCL/ToolHCHL",
+  "llama_path": "/data/ptf/models_hf/Meta-Llama-3-8B",
+  "run_parent": "/data/ptf/l2p_experiments/tool_l2p_faithful_runs",
+  "checkpoint_parent": "/data/ptf/l2p_experiments/tool_l2p_faithful_artifacts",
+  "seed": 42,
+  "max_length": 512,
+  "validation_fraction": 0.05,
+  "epochs": 10,
+  "maximum_epochs_by_stage": {
+    "base": 5,
+    "task1": 30,
+    "task2": 30,
+    "task3": 30
+  },
+  "minimum_epochs": 10,
+  "minimum_epochs_by_stage": {
+    "base": 5,
+    "task1": 10,
+    "task2": 10,
+    "task3": 10
+  },
+  "fixed_epoch_budget": false,
+  "resume_if_available": true,
+  "early_stopping_patience": 10,
+  "early_stopping_patience_by_stage": {
+    "task3": 999
+  },
+  "early_stopping_min_delta": 0.0005,
+  "early_stopping_use_loss_plateau_by_stage": {
+    "task1": true,
+    "task2": true,
+    "task3": true
+  },
+  "early_stopping_loss_relative_delta": 0.01,
+  "early_stopping_loss_patience": 3,
+  "per_device_batch_size": 16,
+  "eval_per_device_batch_size": 32,
+  "gradient_accumulation_steps": 2,
+  "formal_world_size": 2,
+  "base_learning_rate": 0.0001,
+  "incremental_learning_rate": 0.001,
+  "weight_decay": 0.0,
+  "warmup_fraction": 0.05,
+  "gradient_clip_norm": 1.0,
+  "training_ce_scope": "global_visible",
+  "classifier_initialization": "kaiming_uniform",
+  "pull_constraint_coefficient": 0.5,
+  "prompt_frequency_loss_coefficient": 0.1,
+  "prompt_frequency_temperature": 0.07,
+  "prompt_frequency_max_usage_fraction": 0.1,
+  "diagnostic_expected_result_shape_percent": {
+    "matrix_recall_at_1": {
+      "base/base": [
+        18,
+        28
+      ],
+      "task1/base": [
+        14,
+        21
+      ],
+      "task1/task1": [
+        22,
+        36
+      ],
+      "task2/base": [
+        10,
+        18
+      ],
+      "task2/task1": [
+        16,
+        28
+      ],
+      "task2/task2": [
+        20,
+        34
+      ],
+      "task3/base": [
+        8,
+        16
+      ],
+      "task3/task1": [
+        13,
+        25
+      ],
+      "task3/task2": [
+        17,
+        29
+      ],
+      "task3/task3": [
+        20,
+        35
+      ]
+    },
+    "final_global": {
+      "recall@1": [
+        8,
+        15
+      ],
+      "recall@3": [
+        14,
+        24
+      ],
+      "recall@5": [
+        18,
+        30
+      ],
+      "mrr": [
+        11,
+        20
+      ]
+    },
+    "average_recall_at_1_forgetting_points": [
+      8,
+      15
+    ],
+    "role": "diagnostic expectation supplied by the user; never an optimization target or result filter"
+  },
+  "mixed_precision": "bf16",
+  "pool_size": 50,
+  "prompt_length": 10,
+  "top_k": 4,
+  "selection_pooling": "masked_mean",
+  "classification_pooling": "last_nonpad",
+  "cache_frozen_selection_queries": false,
+  "selection_cache_batch_size": 32,
+  "routing_drift_batch_size": 2048,
+  "group_batches_by_query_length": true,
+  "num_workers": 2,
+  "smoke_labels": 8,
+  "smoke_samples_per_label": 4,
+  "smoke_batch_size": 8,
+  "smoke_steps": 2400,
+  "smoke_learning_rate": 0.002,
+  "smoke_min_recall_at_1": 0.75,
+  "smoke_max_loss_ratio": 0.55,
+  "forbidden_mechanisms": {
+    "replay": false,
+    "old_query_buffer": false,
+    "knowledge_distillation": false,
+    "ewc": false,
+    "pgp": false,
+    "coda_orthogonality": false,
+    "prompt_diversity_loss": false,
+    "toolhcl_router": false,
+    "l1_l2_box": false,
+    "hierarchical_loss": false,
+    "cosine_classifier": false,
+    "freeze_old_prompts": false,
+    "freeze_old_classifier_rows": false,
+    "task_specific_prompts": false,
+    "old_new_logit_calibration": false
+  },
+  "allow_loss_plateau_continuation": true,
+  "config_source": "/data/ptf/l2p_experiments/configs/tool_l2p_faithful_global_visible_seed42_20260717.json",
+  "llama_path_requested": "/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/models_hf/Meta-Llama-3-8B",
+  "created_at": "2026-07-17T02:12:58.491172",
+  "run_dir": "/data/ptf/l2p_experiments/tool_l2p_faithful_runs/tool_l2p_faithful_global_visible_seed42_20260717_021258",
+  "llama_config_sha256": "2430cee764b6530ff8673cf9ba8561e1d5a33152d503cd0de909ff5718261441",
+  "tokenizer_config_sha256": "690727b4fed286383df1c7ca5e805124cb70c6eb4529f807c7b2e60ff741da7e",
+  "torch_version": "2.5.1+cu121",
+  "cuda_version": "12.1",
+  "visible_cuda_devices_at_creation": null,
+  "checkpoint_storage_resolved": "/data/ptf/l2p_experiments/tool_l2p_faithful_artifacts/tool_l2p_faithful_global_visible_seed42_20260717_021258/checkpoints"
+}

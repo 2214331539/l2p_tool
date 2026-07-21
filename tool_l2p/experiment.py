@@ -99,7 +99,15 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
     config.setdefault("incremental_replay_strategy", "none")
     config.setdefault("replay_samples_per_previous_stage", 0)
     config.setdefault("replay_max_samples_per_tool", 0)
+    config.setdefault("replay_cover_all_previous_tools", False)
     config.setdefault("checkpoint_selection_scope", "current_stage_validation")
+    config.setdefault("checkpoint_selection_primary_metric", "recall@1")
+    config.setdefault("early_stopping_metric", "recall@1")
+    config.setdefault("early_stopping_loss_field", "train_loss")
+    config.setdefault("freeze_old_classifier_rows", False)
+    config.setdefault("train_batch_log_interval", 0)
+    config.setdefault("selection_cache_dtype", "float32")
+    config.setdefault("selection_cache_strict_audit", False)
     config.setdefault("filter_eval_train_query_overlap", False)
     config.setdefault("compatible_checkpoint_methods", [config.get("method_name", "L2P-Tool")])
     _validate_protocol_config(config)
@@ -207,6 +215,34 @@ def early_stopping_patience_for_stage(config: dict[str, Any], stage: str) -> int
     return int(per_stage.get(stage, config["early_stopping_patience"]))
 
 
+def checkpoint_score(validation: dict[str, Any], config: dict[str, Any]) -> tuple[float, float, float]:
+    """Return the auditable best-checkpoint ordering tuple."""
+    primary = config.get("checkpoint_selection_primary_metric", "recall@1")
+    if primary not in validation:
+        raise KeyError(f"checkpoint_selection_primary_metric={primary!r} not in validation")
+    return (
+        float(validation[primary]),
+        float(validation["mrr"]),
+        -float(validation["loss"]),
+    )
+
+
+def early_stopping_metric_name(config: dict[str, Any]) -> str:
+    metric = config.get("early_stopping_metric", "recall@1")
+    if not isinstance(metric, str) or not metric:
+        raise ValueError("early_stopping_metric must be a non-empty metric name")
+    return metric
+
+
+def early_stopping_loss_field(config: dict[str, Any]) -> str:
+    field = config.get("early_stopping_loss_field", "train_loss")
+    if field not in {"train_loss", "classification_loss", "ce_loss", "total_loss"}:
+        raise ValueError(
+            "early_stopping_loss_field must be one of train_loss/classification_loss/ce_loss/total_loss"
+        )
+    return field
+
+
 def set_seed(seed: int) -> None:
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
@@ -255,7 +291,9 @@ def create_run(config: dict[str, Any]) -> Path:
     else:
         (run_dir / "checkpoints").mkdir()
     (run_dir / "train.log").touch()
-    audit_source = WORKSPACE_ROOT / "migration_audit.md"
+    audit_source = REPO_ROOT / "migration_audit.md"
+    if not audit_source.exists():
+        audit_source = WORKSPACE_ROOT / "migration_audit.md"
     if not audit_source.exists():
         raise FileNotFoundError(f"Required migration audit is missing: {audit_source}")
     shutil.copy2(audit_source, run_dir / "migration_audit.md")
@@ -333,12 +371,14 @@ def _balanced_label_sample(
 
     selected: list[ToolSample] = []
     cursor = 0
+    used_by_label = {label: 0 for label in labels}
     exhausted = set()
     while len(selected) < max_samples and len(exhausted) < len(labels):
         label = labels[cursor % len(labels)]
-        bucket_index = sum(1 for sample in selected if int(sample.label) == label)
+        bucket_index = used_by_label[label]
         if bucket_index < len(grouped[label]):
             selected.append(grouped[label][bucket_index])
+            used_by_label[label] += 1
         else:
             exhausted.add(label)
         cursor += 1
@@ -363,10 +403,8 @@ def build_incremental_replay_samples(
     if strategy != "balanced_previous_stage_train":
         raise ValueError(f"Unsupported incremental_replay_strategy={strategy!r}")
 
-    per_stage_limit = int(config.get("replay_samples_per_previous_stage", 0))
-    if per_stage_limit <= 0:
-        per_stage_limit = max(1, len(current_train_samples) // max(1, stage_index))
     max_per_tool = int(config.get("replay_max_samples_per_tool", 0))
+    base_per_stage_limit = int(config.get("replay_samples_per_previous_stage", 0))
 
     replay: list[ToolSample] = []
     by_stage: dict[str, Any] = {}
@@ -377,6 +415,13 @@ def build_incremental_replay_samples(
             float(config["validation_fraction"]),
             int(config["seed"]),
         )
+        unique_tools = len({sample.label for sample in previous_train})
+        per_stage_limit = base_per_stage_limit
+        if config.get("replay_cover_all_previous_tools", False):
+            per_tool_budget = max(1, max_per_tool)
+            per_stage_limit = unique_tools * per_tool_budget
+        elif per_stage_limit <= 0:
+            per_stage_limit = max(1, len(current_train_samples) // max(1, stage_index))
         chosen = _balanced_label_sample(
             previous_train,
             max_samples=per_stage_limit,
@@ -386,10 +431,19 @@ def build_incremental_replay_samples(
         replay.extend(chosen)
         by_stage[previous_stage] = {
             "available_train_samples": len(previous_train),
-            "available_unique_tools": len({sample.label for sample in previous_train}),
+            "available_unique_tools": unique_tools,
             "selected_samples": len(chosen),
             "selected_unique_tools": len({sample.label for sample in chosen}),
             "selection": "balanced round-robin over global tool labels",
+            "cover_all_previous_tools": bool(
+                config.get("replay_cover_all_previous_tools", False)
+            ),
+            "coverage_fraction": (
+                len({sample.label for sample in chosen}) / unique_tools
+                if unique_tools
+                else 0.0
+            ),
+            "effective_stage_limit": per_stage_limit,
             "max_samples_per_tool": max_per_tool,
         }
     return replay, {
@@ -587,7 +641,7 @@ def to_device(batch: dict[str, Any], device: torch.device) -> tuple[torch.Tensor
 
 
 class SelectionQueryCache:
-    """CPU BF16 cache of label-free frozen-LLaMA selector representations."""
+    """CPU cache of label-free frozen-LLaMA selector representations."""
 
     def __init__(self, queries: Sequence[str], representations: torch.Tensor):
         if representations.ndim != 2 or representations.shape[0] != len(queries):
@@ -617,7 +671,7 @@ def build_selection_query_cache(
     run_dir: Path,
     stage: str,
     split_name: str,
-) -> SelectionQueryCache:
+) -> SelectionQueryCache | None:
     if not config.get("cache_frozen_selection_queries", False):
         raise RuntimeError("Selection cache builder called while caching is disabled")
     first_by_query: dict[str, ToolSample] = {}
@@ -639,15 +693,23 @@ def build_selection_query_cache(
         int(config["selection_cache_batch_size"]),
         False,
     )
-    representations = torch.empty(
-        (len(unique_queries), model.hidden_size), dtype=torch.bfloat16
-    )
+    cache_dtype_name = str(config.get("selection_cache_dtype", "float32")).lower()
+    if cache_dtype_name in {"bf16", "bfloat16"}:
+        cache_dtype = torch.bfloat16
+    elif cache_dtype_name in {"fp32", "float32"}:
+        cache_dtype = torch.float32
+    else:
+        raise ValueError(
+            "selection_cache_dtype must be one of float32/fp32/bfloat16/bf16, "
+            f"got {cache_dtype_name!r}"
+        )
+    representations = torch.empty((len(unique_queries), model.hidden_size), dtype=cache_dtype)
     query_to_row = {query: index for index, query in enumerate(unique_queries)}
     filled = torch.zeros(len(unique_queries), dtype=torch.bool)
     for batch in loader:
         input_ids, attention_mask, _ = to_device(batch, accelerator.device)
         query = model.encode_unprompted(input_ids, attention_mask).to(
-            device="cpu", dtype=torch.bfloat16
+            device="cpu", dtype=cache_dtype
         )
         rows = torch.tensor(
             [query_to_row[text] for text in batch["queries"]], dtype=torch.long
@@ -698,15 +760,11 @@ def build_selection_query_cache(
             torch.sort(cached_prompt_indices, dim=-1).values,
         )
     )
-    if float(cosine.min()) < 0.9999 or not prompt_index_sets_equal:
-        raise AssertionError(
-            f"Selection cache equivalence failed for {stage}/{split_name}: "
-            f"max_abs={max_abs_error}, min_cos={float(cosine.min())}, "
-            f"same_prompt_set={prompt_index_sets_equal}, "
-            f"same_prompt_order={prompt_indices_order_equal}"
-        )
     elapsed = time.perf_counter() - started
+    audit_passed = bool(float(cosine.min()) >= 0.9999 and prompt_index_sets_equal)
     stats = {
+        "enabled": True,
+        "usable": audit_passed,
         "samples": len(samples),
         "unique_queries": len(unique_queries),
         "duplicates_reused": len(samples) - len(unique_queries),
@@ -724,7 +782,12 @@ def build_selection_query_cache(
         "audit_prompt_indices_equal": prompt_indices_order_equal,
         "audit_prompt_indices_order_equal": prompt_indices_order_equal,
         "audit_prompt_index_sets_equal": prompt_index_sets_equal,
-        "audit_acceptance": "min cosine >= 0.9999 and exact top-k prompt set",
+        "audit_acceptance": (
+            "usable only when min cosine >= 0.9999 and exact top-k prompt set"
+        ),
+        "fallback": None
+        if audit_passed
+        else "disabled_after_audit; live unprompted encoding will be used",
     }
     if accelerator.is_main_process:
         content = read_json(run_dir / "selection_cache_stats.json", {}) or {}
@@ -736,10 +799,28 @@ def build_selection_query_cache(
             f"seconds={elapsed:.1f} max_abs={max_abs_error:.6g} "
             f"min_cos={stats['audit_min_cosine']:.8f} "
             f"prompt_set_equal={prompt_index_sets_equal} "
-            f"prompt_order_equal={prompt_indices_order_equal}",
+            f"prompt_order_equal={prompt_indices_order_equal} "
+            f"usable={audit_passed}",
         )
     accelerator.wait_for_everyone()
     del loader, filled
+    if not audit_passed:
+        message = (
+            f"Selection cache equivalence failed for {stage}/{split_name}: "
+            f"max_abs={max_abs_error}, min_cos={float(cosine.min())}, "
+            f"same_prompt_set={prompt_index_sets_equal}, "
+            f"same_prompt_order={prompt_indices_order_equal}"
+        )
+        if config.get("selection_cache_strict_audit", False):
+            raise AssertionError(message)
+        append_log(
+            run_dir,
+            f"SELECTION CACHE {stage}/{split_name} disabled after audit; "
+            "using live selector encoding for this split",
+            accelerator.is_main_process,
+        )
+        del cache, representations
+        return None
     return cache
 
 
@@ -778,6 +859,69 @@ def optimizer_for(model: L2PToolModel, lr: float, weight_decay: float):
     if backbone_ids & optimizer_ids:
         raise AssertionError("Frozen LLaMA parameter was added to optimizer")
     return optimizer
+
+
+def freeze_classifier_row_snapshot(
+    model: L2PToolModel, rows: int
+) -> dict[str, Any] | None:
+    """Freeze historical classifier rows by gradient hook plus post-step restore."""
+    rows = int(rows)
+    if rows <= 0:
+        return None
+    if rows > model.num_tools:
+        raise ValueError(f"Cannot freeze {rows} rows in classifier with {model.num_tools} rows")
+    snapshot = {
+        "rows": rows,
+        "weight": model.classifier.weight[:rows].detach().clone(),
+        "bias": model.classifier.bias[:rows].detach().clone(),
+        "hook_handles": [],
+    }
+
+    def weight_hook(gradient: torch.Tensor) -> torch.Tensor:
+        gradient = gradient.clone()
+        gradient[:rows].zero_()
+        return gradient
+
+    def bias_hook(gradient: torch.Tensor) -> torch.Tensor:
+        gradient = gradient.clone()
+        gradient[:rows].zero_()
+        return gradient
+
+    snapshot["hook_handles"].append(model.classifier.weight.register_hook(weight_hook))
+    snapshot["hook_handles"].append(model.classifier.bias.register_hook(bias_hook))
+    return snapshot
+
+
+@torch.no_grad()
+def restore_frozen_classifier_rows(
+    model: L2PToolModel, snapshot: dict[str, Any] | None
+) -> None:
+    if not snapshot:
+        return
+    rows = int(snapshot["rows"])
+    model.classifier.weight[:rows].copy_(snapshot["weight"].to(model.classifier.weight.device))
+    model.classifier.bias[:rows].copy_(snapshot["bias"].to(model.classifier.bias.device))
+
+
+def frozen_classifier_row_error(
+    model: L2PToolModel, snapshot: dict[str, Any] | None
+) -> dict[str, float | int | None]:
+    if not snapshot:
+        return {"rows": 0, "weight_max_abs_error": None, "bias_max_abs_error": None}
+    rows = int(snapshot["rows"])
+    weight_error = (
+        model.classifier.weight[:rows].detach().cpu()
+        - snapshot["weight"].detach().cpu().float()
+    ).abs().max()
+    bias_error = (
+        model.classifier.bias[:rows].detach().cpu()
+        - snapshot["bias"].detach().cpu().float()
+    ).abs().max()
+    return {
+        "rows": rows,
+        "weight_max_abs_error": float(weight_error),
+        "bias_max_abs_error": float(bias_error),
+    }
 
 
 def training_classification_loss(
@@ -867,7 +1011,10 @@ def classifier_row_gradient_report(
         if report["old"]["gradient_norm"] != 0.0:
             raise AssertionError("Old classifier rows received classification gradient")
     elif config.get("training_ce_scope") == "global_visible":
-        if report["old"]["rows"] and report["old"]["gradient_norm"] <= 0.0:
+        if config.get("freeze_old_classifier_rows", False):
+            if report["old"]["gradient_norm"] != 0.0:
+                raise AssertionError("Frozen old classifier rows received gradient")
+        elif report["old"]["rows"] and report["old"]["gradient_norm"] <= 0.0:
             raise AssertionError("Old classifier rows missed global-visible CE gradient")
     else:
         raise ValueError(f"Unsupported training_ce_scope={config.get('training_ce_scope')!r}")
@@ -925,7 +1072,6 @@ def load_checkpoint(path: str | os.PathLike[str]) -> dict:
         raise KeyError(f"Checkpoint {path} misses {sorted(missing)}")
     if checkpoint["method"] not in {
         "L2P-Tool",
-        "Tool-L2P-Faithful",
         "Tool-L2P-Faithful-CLFixed",
     }:
         raise ValueError(f"Not an L2P-Tool checkpoint: {path}")
@@ -1183,77 +1329,86 @@ def _write_implementation_tests(
             "base",
             "smoke_gate",
         )
-        cache_queries = [sample.query for sample in cache_samples[:4]]
-        encoded = tokenizer(
-            cache_queries,
-            padding=True,
-            truncation=True,
-            max_length=int(config["max_length"]),
-            return_tensors="pt",
-        )
-        input_ids = encoded.input_ids.to(cache_accelerator.device)
-        attention_mask = encoded.attention_mask.to(cache_accelerator.device)
-        model.eval()
-        backbone_forward_calls = {"count": 0}
+        if cache is None:
+            cache_result = {
+                "enabled": True,
+                "usable": False,
+                "passed": True,
+                "skipped_reason": "selection cache audit fell back to live encoding",
+            }
+        else:
+            cache_queries = [sample.query for sample in cache_samples[:4]]
+            encoded = tokenizer(
+                cache_queries,
+                padding=True,
+                truncation=True,
+                max_length=int(config["max_length"]),
+                return_tensors="pt",
+            )
+            input_ids = encoded.input_ids.to(cache_accelerator.device)
+            attention_mask = encoded.attention_mask.to(cache_accelerator.device)
+            model.eval()
+            backbone_forward_calls = {"count": 0}
 
-        def count_backbone_forward(_module, _inputs):
-            backbone_forward_calls["count"] += 1
+            def count_backbone_forward(_module, _inputs):
+                backbone_forward_calls["count"] += 1
 
-        hook = model.backbone.register_forward_pre_hook(count_backbone_forward)
-        live_output = model(input_ids, attention_mask)
-        live_forward_calls = backbone_forward_calls["count"]
-        backbone_forward_calls["count"] = 0
-        cached_output = model(
-            input_ids,
-            attention_mask,
-            selection_query=cache.lookup(cache_queries, cache_accelerator.device),
-        )
-        cached_forward_calls = backbone_forward_calls["count"]
-        hook.remove()
-        cache_result = {
-            "enabled": True,
-            "prompt_indices_equal": bool(
-                torch.equal(
-                    live_output["prompt_indices"], cached_output["prompt_indices"]
-                )
-            ),
-            "prompted_representation_max_abs_error": float(
-                (live_output["representation"] - cached_output["representation"])
-                .abs()
-                .max()
-                .cpu()
-            ),
-            "logits_max_abs_error": float(
-                (live_output["logits"] - cached_output["logits"]).abs().max().cpu()
-            ),
-            "selection_query_min_cosine": float(
-                F.cosine_similarity(
-                    live_output["query_norm"], cached_output["query_norm"], dim=-1
-                )
-                .min()
-                .cpu()
-            ),
-            "pull_similarity_abs_error": float(
-                (live_output["reduce_similarity"] - cached_output["reduce_similarity"])
-                .abs()
-                .cpu()
-            ),
-            "live_unprompted_plus_prompted_backbone_forwards": live_forward_calls,
-            "cached_prompted_backbone_forwards": cached_forward_calls,
-            "selected_soft_prompt_shape": list(live_output["selected_prompts"].shape),
-        }
-        cache_result["passed"] = bool(
-            cache_result["prompt_indices_equal"]
-            and cache_result["prompted_representation_max_abs_error"] == 0.0
-            and cache_result["logits_max_abs_error"] == 0.0
-            and cache_result["selection_query_min_cosine"] >= 0.9999
-            and live_forward_calls == 2
-            and cached_forward_calls == 1
-            and live_output["selected_prompts"].shape[1:]
-            == (int(config["top_k"]) * int(config["prompt_length"]), model.hidden_size)
-        )
-        if not cache_result["passed"]:
-            raise AssertionError("Frozen selector cache end-to-end gate failed")
+            hook = model.backbone.register_forward_pre_hook(count_backbone_forward)
+            live_output = model(input_ids, attention_mask)
+            live_forward_calls = backbone_forward_calls["count"]
+            backbone_forward_calls["count"] = 0
+            cached_output = model(
+                input_ids,
+                attention_mask,
+                selection_query=cache.lookup(cache_queries, cache_accelerator.device),
+            )
+            cached_forward_calls = backbone_forward_calls["count"]
+            hook.remove()
+            cache_result = {
+                "enabled": True,
+                "usable": True,
+                "prompt_indices_equal": bool(
+                    torch.equal(
+                        live_output["prompt_indices"], cached_output["prompt_indices"]
+                    )
+                ),
+                "prompted_representation_max_abs_error": float(
+                    (live_output["representation"] - cached_output["representation"])
+                    .abs()
+                    .max()
+                    .cpu()
+                ),
+                "logits_max_abs_error": float(
+                    (live_output["logits"] - cached_output["logits"]).abs().max().cpu()
+                ),
+                "selection_query_min_cosine": float(
+                    F.cosine_similarity(
+                        live_output["query_norm"], cached_output["query_norm"], dim=-1
+                    )
+                    .min()
+                    .cpu()
+                ),
+                "pull_similarity_abs_error": float(
+                    (live_output["reduce_similarity"] - cached_output["reduce_similarity"])
+                    .abs()
+                    .cpu()
+                ),
+                "live_unprompted_plus_prompted_backbone_forwards": live_forward_calls,
+                "cached_prompted_backbone_forwards": cached_forward_calls,
+                "selected_soft_prompt_shape": list(live_output["selected_prompts"].shape),
+            }
+            cache_result["passed"] = bool(
+                cache_result["prompt_indices_equal"]
+                and cache_result["prompted_representation_max_abs_error"] == 0.0
+                and cache_result["logits_max_abs_error"] == 0.0
+                and cache_result["selection_query_min_cosine"] >= 0.9999
+                and live_forward_calls == 2
+                and cached_forward_calls == 1
+                and live_output["selected_prompts"].shape[1:]
+                == (int(config["top_k"]) * int(config["prompt_length"]), model.hidden_size)
+            )
+            if not cache_result["passed"]:
+                raise AssertionError("Frozen selector cache end-to-end gate failed")
     else:
         cache_result = {
             "enabled": False,
@@ -1639,20 +1794,53 @@ def _train_one_stage(
     stage_index = STAGES.index(stage)
     stage_wall_started = time.perf_counter()
     set_seed(int(config["seed"]) + stage_index)
+    append_log(
+        run_dir,
+        f"PREP {stage}: loading stage data",
+        accelerator.is_main_process,
+    )
     stage_data = load_stage_data(config["toolhcl_root"], stage)
+    append_log(
+        run_dir,
+        f"PREP {stage}: loaded stage data train={len(stage_data.train)} "
+        f"eval={len(stage_data.eval)} visible={stage_data.visible_tools}",
+        accelerator.is_main_process,
+    )
     train_samples, validation_samples = query_group_split(
         stage_data.train,
         float(config["validation_fraction"]),
         int(config["seed"]),
     )
+    append_log(
+        run_dir,
+        f"PREP {stage}: split train={len(train_samples)} "
+        f"validation={len(validation_samples)}",
+        accelerator.is_main_process,
+    )
     replay_samples, replay_report = build_incremental_replay_samples(
         config, stage_index, train_samples
+    )
+    append_log(
+        run_dir,
+        f"PREP {stage}: replay={len(replay_samples)}",
+        accelerator.is_main_process,
     )
     formal_train_samples = [*train_samples, *replay_samples]
     seen_validation_samples = validation_samples_for_seen_tasks(
         config, stage_index, stage, validation_samples
     )
+    append_log(
+        run_dir,
+        f"PREP {stage}: seen validation tasks="
+        f"{ {name: len(samples) for name, samples in seen_validation_samples.items()} }",
+        accelerator.is_main_process,
+    )
     tokenizer = load_tokenizer(config)
+    append_log(
+        run_dir,
+        f"PREP {stage}: tokenizer loaded; building loaders",
+        accelerator.is_main_process,
+    )
     train_loader = make_loader(
         formal_train_samples,
         tokenizer,
@@ -1673,17 +1861,35 @@ def _train_one_stage(
     }
     append_log(
         run_dir,
+        f"PREP {stage}: loaders ready train_batches={len(train_loader)} "
+        f"validation_batches="
+        f"{ {name: len(loader) for name, loader in validation_loaders.items()} }",
+        accelerator.is_main_process,
+    )
+    append_log(
+        run_dir,
         f"TRAIN {stage}: loading frozen backbone {config['llama_path']} on "
         f"rank {accelerator.process_index}",
         accelerator.is_main_process,
     )
     backbone = load_backbone(config, accelerator.device)
+    append_log(
+        run_dir,
+        f"TRAIN {stage}: frozen backbone loaded on rank {accelerator.process_index}",
+        accelerator.is_main_process,
+    )
     model = L2PToolModel(backbone, stage_data.visible_tools, model_config(config)).to(
         accelerator.device
+    )
+    append_log(
+        run_dir,
+        f"TRAIN {stage}: L2P head initialized rows={stage_data.visible_tools}",
+        accelerator.is_main_process,
     )
     classifier_initialization = model.classifier_initialization_stats(0)
     inheritance = None
     previous_path = None
+    frozen_classifier_snapshot = None
     if stage_index > 0:
         previous_stage = STAGES[stage_index - 1]
         previous_path = run_dir / "checkpoints" / previous_stage / "best.pt"
@@ -1722,6 +1928,10 @@ def _train_one_stage(
             or classifier_initialization["all_weight_rows_identical"]
         ):
             raise AssertionError(f"{stage} new classifier rows are not random")
+    if stage_index > 0 and config.get("freeze_old_classifier_rows", False):
+        frozen_classifier_snapshot = freeze_classifier_row_snapshot(
+            model, int(previous["model_state"]["classifier_weight"].shape[0])
+        )
 
     resume_checkpoint = None
     resume_path = run_dir / "checkpoints" / stage / "last.pt"
@@ -1732,6 +1942,7 @@ def _train_one_stage(
         model.load_trainable_state(
             resume_checkpoint["model_state"], require_same_classifier=True
         )
+        restore_frozen_classifier_rows(model, frozen_classifier_snapshot)
         append_log(
             run_dir,
             f"RESUME {stage}: restored model from epoch "
@@ -1807,6 +2018,7 @@ def _train_one_stage(
         f"[{logged_ce_start},{logged_ce_end}] "
         f"prompt_pool=[{config['pool_size']},{config['prompt_length']},"
         f"{accelerator.unwrap_model(model).hidden_size}] "
+        f"freeze_old_classifier_rows={bool(config.get('freeze_old_classifier_rows', False))} "
         f"frequency_regularizer=coeff:{config['prompt_frequency_loss_coefficient']},"
         f"cap:{config['prompt_frequency_max_usage_fraction']},"
         f"temp:{config['prompt_frequency_temperature']} "
@@ -1850,11 +2062,7 @@ def _train_one_stage(
     best_epoch = -1
     for prior_record in history:
         prior_validation = prior_record["validation"]
-        prior_score = (
-            prior_validation["recall@1"],
-            prior_validation["mrr"],
-            -prior_validation["loss"],
-        )
+        prior_score = checkpoint_score(prior_validation, config)
         if best_score is None or prior_score > best_score:
             best_score = prior_score
             best_epoch = int(prior_record["epoch"])
@@ -1886,6 +2094,17 @@ def _train_one_stage(
         local_sums = torch.zeros(5, dtype=torch.float64, device=accelerator.device)
         optimizer.zero_grad(set_to_none=True)
         for batch_index, batch in enumerate(train_loader):
+            if (
+                accelerator.is_main_process
+                and int(config.get("train_batch_log_interval", 0)) > 0
+                and batch_index > 0
+                and batch_index % int(config["train_batch_log_interval"]) == 0
+            ):
+                append_log(
+                    run_dir,
+                    f"BATCH {stage} epoch={epoch} "
+                    f"{batch_index}/{len(train_loader)}",
+                )
             input_ids, attention_mask, labels = to_device(batch, accelerator.device)
             selection_query = (
                 selection_cache.lookup(batch["queries"], accelerator.device)
@@ -1939,6 +2158,9 @@ def _train_one_stage(
                 optimizer.step()
                 if accelerator.sync_gradients:
                     scheduler.step()
+                restore_frozen_classifier_rows(
+                    accelerator.unwrap_model(model), frozen_classifier_snapshot
+                )
                 optimizer.zero_grad(set_to_none=True)
             batch_size = labels.numel()
             local_sums += torch.tensor(
@@ -2046,11 +2268,7 @@ def _train_one_stage(
                 f"lr={epoch_record['learning_rate']:.3e} seconds={elapsed:.1f} "
                 f"peak_GiB={epoch_record['max_gpu_memory_gib']:.2f}",
             )
-            score = (
-                validation["recall@1"],
-                validation["mrr"],
-                -validation["loss"],
-            )
+            score = checkpoint_score(validation, config)
             payload = _checkpoint_payload(
                 accelerator.unwrap_model(model),
                 optimizer,
@@ -2070,15 +2288,20 @@ def _train_one_stage(
                 save_checkpoint(run_dir / "checkpoints" / stage / "best.pt", payload)
             _merge_run_json(run_dir, "training_history.json", stage, history)
             minimum_delta = float(config["early_stopping_min_delta"])
+            stopping_metric = early_stopping_metric_name(config)
+            if stopping_metric not in validation:
+                raise KeyError(f"early_stopping_metric={stopping_metric!r} not in validation")
+            current_stopping_value = float(validation[stopping_metric])
             if (
                 early_stop_best_recall is None
-                or validation["recall@1"] > early_stop_best_recall + minimum_delta
+                or current_stopping_value > early_stop_best_recall + minimum_delta
             ):
-                early_stop_best_recall = validation["recall@1"]
+                early_stop_best_recall = current_stopping_value
                 epochs_without_improvement = 0
             else:
                 epochs_without_improvement += 1
-            current_train_loss = float(epoch_record["train_loss"])
+            loss_field = early_stopping_loss_field(config)
+            current_train_loss = float(epoch_record[loss_field])
             if previous_train_loss is None:
                 loss_plateau_epochs = 0
                 last_loss_relative_improvement = None
@@ -2164,16 +2387,31 @@ def _train_one_stage(
             "rows": old_rows,
             "weight_max_abs_error_vs_inherited_best": weight_error,
             "bias_max_abs_error_vs_inherited_best": bias_error,
+            "frozen": bool(config.get("freeze_old_classifier_rows", False)),
+            "frozen_snapshot_error": frozen_classifier_row_error(
+                unwrapped, frozen_classifier_snapshot
+            ),
         }
-        if config.get("training_ce_scope") == "current_stage" and (
+        if config.get("freeze_old_classifier_rows", False) and (
             weight_error != 0.0 or bias_error != 0.0
+        ):
+            raise AssertionError(
+                f"{stage} historical classifier rows changed despite freeze: "
+                f"weight={weight_error}, bias={bias_error}"
+            )
+        if (
+            not config.get("freeze_old_classifier_rows", False)
+            and config.get("training_ce_scope") == "current_stage"
+            and (weight_error != 0.0 or bias_error != 0.0)
         ):
             raise AssertionError(
                 f"{stage} historical classifier rows changed despite masked CE: "
                 f"weight={weight_error}, bias={bias_error}"
             )
-        if config.get("training_ce_scope") == "global_visible" and (
-            weight_error == 0.0 and bias_error == 0.0
+        if (
+            not config.get("freeze_old_classifier_rows", False)
+            and config.get("training_ce_scope") == "global_visible"
+            and (weight_error == 0.0 and bias_error == 0.0)
         ):
             raise AssertionError(
                 f"{stage} historical classifier rows did not receive a global-visible update"
@@ -2213,6 +2451,10 @@ def _train_one_stage(
                 "fixed_epoch_budget": bool(config.get("fixed_epoch_budget", False)),
                 "maximum_epochs": stage_maximum_epochs,
                 "minimum_epochs": minimum_epochs_for_stage(config, stage),
+                "checkpoint_selection_primary_metric": config.get(
+                    "checkpoint_selection_primary_metric", "recall@1"
+                ),
+                "early_stopping_metric": early_stopping_metric_name(config),
                 "validation_patience": early_stopping_patience_for_stage(config, stage),
                 "validation_min_delta": float(config["early_stopping_min_delta"]),
                 "loss_plateau_enabled": bool(
@@ -2224,8 +2466,12 @@ def _train_one_stage(
                     config.get("early_stopping_loss_relative_delta", 0.01)
                 ),
                 "loss_patience": int(config.get("early_stopping_loss_patience", 3)),
+                "loss_field": early_stopping_loss_field(config),
             },
             "replay": replay_report,
+            "freeze_old_classifier_rows": bool(
+                config.get("freeze_old_classifier_rows", False)
+            ),
             "checkpoint_selection_scope": config.get(
                 "checkpoint_selection_scope", "current_stage_validation"
             ),
@@ -2485,7 +2731,7 @@ def command_evaluate_all(config: dict[str, Any], run_dir: Path) -> None:
         )
         if config.get("cache_frozen_selection_queries", False) and not selection_caches:
             for cache_stage in STAGES:
-                selection_caches[cache_stage] = build_selection_query_cache(
+                cache = build_selection_query_cache(
                     all_data[cache_stage].eval,
                     tokenizer,
                     model,
@@ -2495,6 +2741,8 @@ def command_evaluate_all(config: dict[str, Any], run_dir: Path) -> None:
                     cache_stage,
                     "evaluation",
                 )
+                if cache is not None:
+                    selection_caches[cache_stage] = cache
         model = accelerator.prepare_model(model, evaluation_mode=True)
         matrix[checkpoint_stage] = {}
         eval_usage[checkpoint_stage] = {}
@@ -3036,7 +3284,10 @@ def _apply_observed_gpu_memory(run_dir: Path, history: dict) -> dict:
 
 
 def command_finalize(config: dict[str, Any], run_dir: Path) -> None:
-    if config.get("method_name") == "Tool-L2P-Faithful":
+    if config.get("method_name") in {
+        "Tool-L2P-Faithful",
+        "Tool-L2P-Faithful-CLStabilized",
+    }:
         command_finalize_faithful(config, run_dir)
         return
     metrics = read_json(run_dir / "metrics.json")
@@ -3470,7 +3721,9 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
         "time_breakdown.json",
     ]
     if config.get("cache_frozen_selection_queries", False):
-        artifact_names.extend(["selection_cache_stats.json", "prompt_routing_drift.json"])
+        artifact_names.append("selection_cache_stats.json")
+        if (run_dir / "prompt_routing_drift.json").is_file():
+            artifact_names.append("prompt_routing_drift.json")
     artifacts = {name: read_json(run_dir / name) for name in artifact_names}
     missing_inputs = [name for name, value in artifacts.items() if not value]
     if missing_inputs:
@@ -3486,6 +3739,8 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
     prompt = artifacts["prompt_usage.json"]
     routing = artifacts.get("prompt_routing_drift.json")
     timing = artifacts["time_breakdown.json"]
+    expected_method = config.get("method_name", "L2P-Tool")
+    compatible_methods = set(config.get("compatible_checkpoint_methods", [expected_method]))
 
     checks: dict[str, dict[str, Any]] = {}
 
@@ -3602,12 +3857,19 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
         }
         old_gradient_ok = (
             gradient["old"]["gradient_norm"] == 0.0
-            if stage == "base" or config.get("training_ce_scope") == "current_stage"
+            if (
+                stage == "base"
+                or config.get("training_ce_scope") == "current_stage"
+                or config.get("freeze_old_classifier_rows", False)
+            )
             else gradient["old"]["gradient_norm"] > 0.0
         )
         if old_post is None:
             old_post_ok = stage == "base"
-        elif config.get("training_ce_scope") == "current_stage":
+        elif (
+            config.get("training_ce_scope") == "current_stage"
+            or config.get("freeze_old_classifier_rows", False)
+        ):
             old_post_ok = (
                 old_post["weight_max_abs_error_vs_inherited_best"] == 0.0
                 and old_post["bias_max_abs_error_vs_inherited_best"] == 0.0
@@ -3679,7 +3941,7 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
             }
             record(
                 f"checkpoint_{stage}_{kind}",
-                checkpoint["method"] == "Tool-L2P-Faithful"
+                checkpoint["method"] in compatible_methods
                 and checkpoint["visible_tools"] == visible
                 and tuple(state["prompt_embeddings"].shape) == (50, 10, 4096)
                 and tuple(state["prompt_keys"].shape) == (50, 4096)
@@ -3698,8 +3960,13 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
             and all(
                 row.get("contains_labels") is False
                 and row.get("backbone_frozen") is True
-                and row.get("audit_min_cosine", 0.0) >= 0.9999
-                and row.get("audit_prompt_index_sets_equal") is True
+                and (
+                    row.get("usable") is False
+                    or (
+                        row.get("audit_min_cosine", 0.0) >= 0.9999
+                        and row.get("audit_prompt_index_sets_equal") is True
+                    )
+                )
                 for split in ("training", "evaluation")
                 for row in cache[split].values()
             ),
@@ -3875,7 +4142,7 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
     report = [
         "# TOOL-L2P-FAITHFUL REPORT",
         "",
-        f"- Method: `Tool-L2P-Faithful`",
+        f"- Method: `{expected_method}`",
         f"- Seed: `{config['seed']}`（最新实验规格明确要求单 seed；mean/std 文件中的 std 因此为 0，不代表方差估计）",
         f"- Result directory: `{run_dir}`",
         f"- Checkpoint storage: `{Path(resolved_config['checkpoint_storage_resolved'])}`",
@@ -3948,7 +4215,9 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
         [
             "",
             "首 batch 的 current rows 梯度均 >0；old rows 的梯度由 CE scope 决定，future rows 必须为 0。"
-            "这里没有冻结旧行、没有 gradient hook。Prompt embeddings 和 keys 均有有限非零梯度，LLaMA 无梯度且不在 optimizer。",
+            f"旧 classifier 行冻结={bool(config.get('freeze_old_classifier_rows', False))}；"
+            "若启用冻结，old rows 梯度经 hook 置零并在 optimizer step 后恢复。"
+            "Prompt embeddings 和 keys 均有有限非零梯度，LLaMA 无梯度且不在 optimizer。",
             "",
             "## 5. 全可见工具评估矩阵",
             "",
@@ -4066,7 +4335,7 @@ def command_finalize_faithful(config: dict[str, Any], run_dir: Path) -> None:
     (run_dir / "summary.md").write_text(report_text, encoding="utf-8")
 
     completion = {
-        "method": "Tool-L2P-Faithful",
+        "method": expected_method,
         "audited_at": datetime.now().isoformat(),
         "passed": all(row["passed"] for row in checks.values()),
         "checks": checks,

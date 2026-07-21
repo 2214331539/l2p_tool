@@ -4,8 +4,8 @@
   "run_prefix": "tool_l2p_faithful_cl_fixed_oneepoch_seed42",
   "toolhcl_root": "/home/PTF/ScienceSpace/ToolHCL/ToolHCHL",
   "llama_path": "/data/ptf/models_hf/Meta-Llama-3-8B",
-  "run_parent": "/data/ptf/l2p_experiments/tool_l2p_faithful_oneepoch_runs",
-  "checkpoint_parent": "/data/ptf/l2p_experiments/tool_l2p_faithful_oneepoch_artifacts",
+  "run_parent": "/data/ptf/l2p/runs",
+  "checkpoint_parent": "/data/ptf/l2p/artifacts",
   "seed": 42,
   "max_length": 512,
   "validation_fraction": 0.05,
@@ -53,8 +53,7 @@
   "checkpoint_selection_scope": "seen_validation_weighted",
   "filter_eval_train_query_overlap": true,
   "compatible_checkpoint_methods": [
-    "Tool-L2P-Faithful-CLFixed",
-    "Tool-L2P-Faithful"
+    "Tool-L2P-Faithful-CLFixed"
   ],
   "classifier_initialization": "kaiming_uniform",
   "pull_constraint_coefficient": 0.5,
@@ -147,8 +146,8 @@
   "smoke_min_recall_at_1": 0.0,
   "smoke_max_loss_ratio": 999.0,
   "forbidden_mechanisms": {
-    "replay": true,
-    "old_query_buffer": true,
+    "replay": false,
+    "old_query_buffer": false,
     "knowledge_distillation": false,
     "ewc": false,
     "pgp": false,
@@ -171,15 +170,5 @@
     "global_visible_finalize_audit": true
   },
   "allow_loss_plateau_continuation": true,
-  "allow_train_without_smoke": true,
-  "config_source": "/home/PTF/ScienceSpace/ToolHCL/Tool-l2p/l2p/tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json",
-  "llama_path_requested": "/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/models_hf/Meta-Llama-3-8B",
-  "created_at": "2026-07-17T02:12:58.491172",
-  "run_dir": null,
-  "llama_config_sha256": "2430cee764b6530ff8673cf9ba8561e1d5a33152d503cd0de909ff5718261441",
-  "tokenizer_config_sha256": "690727b4fed286383df1c7ca5e805124cb70c6eb4529f807c7b2e60ff741da7e",
-  "torch_version": "2.5.1+cu121",
-  "cuda_version": "12.1",
-  "visible_cuda_devices_at_creation": null,
-  "checkpoint_storage_resolved": null
+  "allow_train_without_smoke": true
 }

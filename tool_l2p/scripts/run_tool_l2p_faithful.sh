@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="/home/PTF/ScienceSpace/ToolHCL/Tool-l2p/l2p"
-CONFIG="${TOOL_L2P_CONFIG:-$REPO_ROOT/tool_l2p/configs/tool_l2p_faithful_cl_fixed.json}"
+CONFIG="${TOOL_L2P_CONFIG:-$REPO_ROOT/tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json}"
 ENTRY_MODULE="tool_l2p.experiment"
 ENTRY_SCRIPT="$REPO_ROOT/tool_l2p/run_experiment.py"
 PYTHON="/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/.venv/bin/python"
@@ -27,7 +27,8 @@ fi
 exec > >(tee -a "$RUN_DIR/console.log") 2>&1
 echo "Tool-L2P-Faithful run: $RUN_DIR"
 echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
-echo "$RUN_DIR" > /home/PTF/ScienceSpace/ToolHCL/Tool-l2p/tool_l2p_faithful_latest_run.txt
+mkdir -p /data/ptf/l2p
+echo "$RUN_DIR" > /data/ptf/l2p/latest_run.txt
 
 if [[ ! -s "$RUN_DIR/data_audit.json" ]]; then
   "$PYTHON" -m "$ENTRY_MODULE" data-audit --config "$CONFIG" --run-dir "$RUN_DIR"

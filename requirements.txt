@@ -1,10 +1,4 @@
-absl-py
-clu==0.0.6
-flax==0.3.5
-jax==0.2.17
-jaxlib==0.1.68  # The jaxlib version must correspond to the version of the existing CUDA installation
-ml_collections
+accelerate
 numpy
-tensorflow-cpu==2.5.0
-tensorflow-datasets==4.3.0
-tensorflow_addons==0.13.0
+torch
+transformers

@@ -14,7 +14,7 @@ import shutil
 import sys
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -22,6 +22,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from accelerate import Accelerator
+from accelerate.utils import InitProcessGroupKwargs
 from torch.utils.data import DataLoader, Sampler
 from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
 from transformers.trainer_pt_utils import LengthGroupedSampler
@@ -112,6 +113,22 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
     config.setdefault("compatible_checkpoint_methods", [config.get("method_name", "L2P-Tool")])
     _validate_protocol_config(config)
     return config
+
+
+def make_distributed_accelerator(
+    config: dict[str, Any], *, gradient_accumulation_steps: int = 1
+) -> Accelerator:
+    timeout_seconds = int(config.get("distributed_timeout_seconds", 600))
+    if timeout_seconds <= 0:
+        raise ValueError("distributed_timeout_seconds must be positive")
+    process_group = InitProcessGroupKwargs(
+        timeout=timedelta(seconds=timeout_seconds)
+    )
+    return Accelerator(
+        mixed_precision=config["mixed_precision"],
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        kwargs_handlers=[process_group],
+    )
 
 
 def _validate_protocol_config(config: dict[str, Any]) -> None:
@@ -342,11 +359,37 @@ def load_backbone(config: dict[str, Any], device: torch.device):
         attn_implementation="sdpa",
     )
     backbone.config.use_cache = False
-    backbone.gradient_checkpointing_enable()
+    if config.get("gradient_checkpointing", True):
+        backbone.gradient_checkpointing_enable()
+    elif hasattr(backbone, "gradient_checkpointing_disable"):
+        backbone.gradient_checkpointing_disable()
     backbone.to(device)
     backbone.eval()
     for parameter in backbone.parameters():
         parameter.requires_grad = False
+    return backbone
+
+
+def load_backbone_distributed(
+    config: dict[str, Any], accelerator: Accelerator, run_dir: Path, context: str
+):
+    """Optionally serialize CPU-heavy model loading across local DDP ranks."""
+    if accelerator.num_processes == 1 or not config.get(
+        "stagger_backbone_loading", False
+    ):
+        return load_backbone(config, accelerator.device)
+    backbone = None
+    for loading_rank in range(accelerator.num_processes):
+        if accelerator.process_index == loading_rank:
+            backbone = load_backbone(config, accelerator.device)
+        accelerator.wait_for_everyone()
+        append_log(
+            run_dir,
+            f"{context}: staggered backbone rank {loading_rank} loaded",
+            accelerator.is_main_process,
+        )
+    if backbone is None:
+        raise AssertionError("Current DDP rank did not load a backbone")
     return backbone
 
 
@@ -1066,15 +1109,38 @@ def save_checkpoint(path: Path, payload: dict) -> None:
 
 def load_checkpoint(path: str | os.PathLike[str]) -> dict:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    required = {"method", "stage", "visible_tools", "model_state", "backbone_path"}
+    required = {
+        "format_version",
+        "method",
+        "stage",
+        "visible_tools",
+        "model_state",
+        "backbone_path",
+    }
     missing = required - checkpoint.keys()
     if missing:
         raise KeyError(f"Checkpoint {path} misses {sorted(missing)}")
-    if checkpoint["method"] not in {
-        "L2P-Tool",
-        "Tool-L2P-Faithful-CLFixed",
-    }:
-        raise ValueError(f"Not an L2P-Tool checkpoint: {path}")
+    if int(checkpoint["format_version"]) != 1:
+        raise ValueError(
+            f"Unsupported L2P-Tool checkpoint format "
+            f"{checkpoint['format_version']!r}: {path}"
+        )
+    if not isinstance(checkpoint["method"], str) or not checkpoint["method"]:
+        raise ValueError(f"L2P-Tool checkpoint has an invalid method name: {path}")
+    model_state = checkpoint["model_state"]
+    required_state = {
+        "prompt_embeddings",
+        "prompt_keys",
+        "classifier_weight",
+        "classifier_bias",
+    }
+    if not isinstance(model_state, dict):
+        raise TypeError(f"L2P-Tool checkpoint model_state is not a mapping: {path}")
+    missing_state = required_state - model_state.keys()
+    if missing_state:
+        raise KeyError(
+            f"Checkpoint {path} model_state misses {sorted(missing_state)}"
+        )
     return checkpoint
 
 
@@ -1084,6 +1150,26 @@ def _broadcast_object(value, accelerator: Accelerator):
     payload = [value if accelerator.is_main_process else None]
     torch.distributed.broadcast_object_list(payload, src=0)
     return payload[0]
+
+
+def _merge_prompt_usage_distributed(
+    usage: PromptUsageAccumulator, accelerator: Accelerator
+) -> PromptUsageAccumulator | None:
+    """Merge prompt diagnostics once per epoch instead of once per batch."""
+    if accelerator.num_processes == 1:
+        return usage
+    gathered: list[PromptUsageAccumulator | None] = [
+        None for _ in range(accelerator.num_processes)
+    ]
+    torch.distributed.all_gather_object(gathered, usage)
+    if not accelerator.is_main_process:
+        return None
+    merged = PromptUsageAccumulator(usage.pool_size, usage.top_k)
+    for item in gathered:
+        if item is None:
+            raise AssertionError("Distributed prompt usage gather returned an empty rank")
+        merged.merge(item)
+    return merged
 
 
 @torch.no_grad()
@@ -1752,22 +1838,36 @@ def evaluate_distributed(
             raise AssertionError(
                 f"Global eval logits={logits.shape[1]}, visible_tools={visible_tools}"
             )
-        gathered_logits, gathered_labels, gathered_indices, gathered_query_norm = (
+        float_logits = logits.detach().float()
+        per_sample_loss = F.cross_entropy(
+            float_logits, labels, reduction="none"
+        )
+        top = torch.topk(
+            float_logits, k=min(5, visible_tools), dim=1, largest=True, sorted=True
+        ).indices
+        target_scores = float_logits.gather(1, labels[:, None])
+        class_ids = torch.arange(visible_tools, device=logits.device)[None, :]
+        ranks = (
+            (float_logits > target_scores).sum(dim=1)
+            + ((float_logits == target_scores) & (class_ids < labels[:, None])).sum(dim=1)
+            + 1
+        )
+        gathered_loss, gathered_labels, gathered_top, gathered_ranks, gathered_indices = (
             accelerator.gather_for_metrics(
                 (
-                    logits.detach(),
+                    per_sample_loss,
                     labels.detach(),
+                    top,
+                    ranks,
                     output["prompt_indices"].detach(),
-                    output["query_norm"].detach(),
                 )
             )
         )
         if accelerator.is_main_process:
-            batch_loss = F.cross_entropy(gathered_logits.float(), gathered_labels, reduction="sum")
-            loss_sum += float(batch_loss.cpu())
+            loss_sum += float(gathered_loss.sum().cpu())
             samples += gathered_labels.numel()
-            metrics.update(gathered_logits.float(), gathered_labels)
-            usage.update(gathered_indices, gathered_query_norm)
+            metrics.update_rankings(gathered_top, gathered_ranks, gathered_labels)
+            usage.update(gathered_indices)
     if accelerator.is_main_process:
         result = metrics.compute()
         result["loss"] = loss_sum / samples
@@ -1872,7 +1972,9 @@ def _train_one_stage(
         f"rank {accelerator.process_index}",
         accelerator.is_main_process,
     )
-    backbone = load_backbone(config, accelerator.device)
+    backbone = load_backbone_distributed(
+        config, accelerator, run_dir, f"TRAIN {stage}"
+    )
     append_log(
         run_dir,
         f"TRAIN {stage}: frozen backbone loaded on rank {accelerator.process_index}",
@@ -1964,6 +2066,23 @@ def _train_one_stage(
         if config.get("cache_frozen_selection_queries", False)
         else None
     )
+    validation_selection_caches = (
+        {
+            validation_stage: build_selection_query_cache(
+                samples,
+                tokenizer,
+                model,
+                config,
+                accelerator,
+                run_dir,
+                stage,
+                f"validation_{validation_stage}",
+            )
+            for validation_stage, samples in seen_validation_samples.items()
+        }
+        if config.get("cache_frozen_selection_queries", False)
+        else {validation_stage: None for validation_stage in seen_validation_samples}
+    )
 
     learning_rate = (
         float(config["base_learning_rate"])
@@ -2018,6 +2137,10 @@ def _train_one_stage(
         f"[{logged_ce_start},{logged_ce_end}] "
         f"prompt_pool=[{config['pool_size']},{config['prompt_length']},"
         f"{accelerator.unwrap_model(model).hidden_size}] "
+        f"selection_cache={selection_cache is not None} "
+        f"gradient_checkpointing={bool(config.get('gradient_checkpointing', True))} "
+        f"prompt_usage_sample_interval="
+        f"{int(config.get('prompt_usage_sample_interval', 1))} "
         f"freeze_old_classifier_rows={bool(config.get('freeze_old_classifier_rows', False))} "
         f"frequency_regularizer=coeff:{config['prompt_frequency_loss_coefficient']},"
         f"cap:{config['prompt_frequency_max_usage_fraction']},"
@@ -2086,10 +2209,11 @@ def _train_one_stage(
             torch.cuda.reset_peak_memory_stats(accelerator.device)
         epoch_started = time.perf_counter()
         model.train()
-        usage = (
-            PromptUsageAccumulator(model_config(config).pool_size, model_config(config).top_k)
-            if accelerator.is_main_process
-            else None
+        usage = PromptUsageAccumulator(
+            model_config(config).pool_size, model_config(config).top_k
+        )
+        usage_sample_interval = max(
+            1, int(config.get("prompt_usage_sample_interval", 1))
         )
         local_sums = torch.zeros(5, dtype=torch.float64, device=accelerator.device)
         optimizer.zero_grad(set_to_none=True)
@@ -2174,22 +2298,20 @@ def _train_one_stage(
                 dtype=torch.float64,
                 device=accelerator.device,
             )
-            gathered_indices, gathered_query_norm = accelerator.gather_for_metrics(
-                (
+            if batch_index % usage_sample_interval == 0:
+                usage.update(
                     output["prompt_indices"].detach(),
                     output["query_norm"].detach(),
                 )
-            )
-            if accelerator.is_main_process:
-                usage.update(gathered_indices, gathered_query_norm)
 
         sums = accelerator.reduce(local_sums, reduction="sum")
+        merged_usage = _merge_prompt_usage_distributed(usage, accelerator)
         current_validation, validation_usage = evaluate_distributed(
             model,
             validation_loaders[stage],
             accelerator,
             stage_data.visible_tools,
-            None,
+            validation_selection_caches[stage],
         )
         validation_by_task = {stage: current_validation}
         for validation_stage in STAGES[:stage_index]:
@@ -2198,7 +2320,7 @@ def _train_one_stage(
                 validation_loaders[validation_stage],
                 accelerator,
                 stage_data.visible_tools,
-                None,
+                validation_selection_caches[validation_stage],
             )
             validation_by_task[validation_stage] = result
         seen_validation = _weighted_global(validation_by_task)
@@ -2228,9 +2350,11 @@ def _train_one_stage(
         if accelerator.num_processes > 1:
             torch.distributed.all_reduce(peak_tensor, op=torch.distributed.ReduceOp.MAX)
         if accelerator.is_main_process:
-            stage_usage_result = usage.compute(
+            stage_usage_result = merged_usage.compute(
                 accelerator.unwrap_model(model).prompt_keys
             )
+            stage_usage_result["sample_interval_batches"] = usage_sample_interval
+            stage_usage_result["sampled_diagnostic"] = usage_sample_interval > 1
             epoch_record = {
                 "epoch": epoch,
                 "train_loss": float(sums[0] / sums[4]),
@@ -2498,7 +2622,16 @@ def _train_one_stage(
         )
     accelerator.wait_for_everyone()
     accelerator.free_memory(model, optimizer, train_loader, *validation_loaders.values())
-    del model, optimizer, scheduler, train_loader, validation_loaders, backbone, selection_cache
+    del (
+        model,
+        optimizer,
+        scheduler,
+        train_loader,
+        validation_loaders,
+        backbone,
+        selection_cache,
+        validation_selection_caches,
+    )
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -2514,8 +2647,8 @@ def command_train_all(config: dict[str, Any], run_dir: Path) -> None:
         "allow_train_without_smoke", False
     ):
         append_log(run_dir, "SMOKE gate skipped by allow_train_without_smoke=true")
-    accelerator = Accelerator(
-        mixed_precision=config["mixed_precision"],
+    accelerator = make_distributed_accelerator(
+        config,
         gradient_accumulation_steps=int(config["gradient_accumulation_steps"]),
     )
     if accelerator.num_processes != int(config["formal_world_size"]):
@@ -2552,8 +2685,8 @@ def command_train_incremental(
         raise FileNotFoundError(
             f"Incremental training from {start_stage} requires {previous_checkpoint}"
         )
-    accelerator = Accelerator(
-        mixed_precision=config["mixed_precision"],
+    accelerator = make_distributed_accelerator(
+        config,
         gradient_accumulation_steps=int(config["gradient_accumulation_steps"]),
     )
     if accelerator.num_processes != int(config["formal_world_size"]):
@@ -2675,7 +2808,7 @@ def _write_prompt_routing_drift(
 
 
 def command_evaluate_all(config: dict[str, Any], run_dir: Path) -> None:
-    accelerator = Accelerator(mixed_precision=config["mixed_precision"])
+    accelerator = make_distributed_accelerator(config)
     if accelerator.num_processes != int(config["formal_world_size"]):
         raise RuntimeError(
             f"Formal evaluation requires world_size={config['formal_world_size']}, "
@@ -2722,7 +2855,9 @@ def command_evaluate_all(config: dict[str, Any], run_dir: Path) -> None:
             accelerator.is_main_process,
         )
         started = time.perf_counter()
-        backbone = load_backbone(config, accelerator.device)
+        backbone = load_backbone_distributed(
+            config, accelerator, run_dir, f"EVAL {checkpoint_stage}"
+        )
         model = L2PToolModel(backbone, expected_visible, model_config(config)).to(
             accelerator.device
         )

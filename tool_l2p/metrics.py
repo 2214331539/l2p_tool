@@ -45,6 +45,20 @@ class RetrievalAccumulator:
             + ((logits == target_scores) & (class_ids < labels[:, None])).sum(dim=1)
             + 1
         )
+        self.update_rankings(top, ranks, labels)
+
+    @torch.no_grad()
+    def update_rankings(
+        self, top: torch.Tensor, ranks: torch.Tensor, labels: torch.Tensor
+    ) -> None:
+        """Accumulate exact metrics from compact Top-K IDs and global ranks."""
+        if top.ndim != 2 or ranks.ndim != 1 or labels.ndim != 1:
+            raise ValueError("Expected top [B,K], ranks [B], and labels [B]")
+        if top.shape[0] != labels.shape[0] or ranks.shape[0] != labels.shape[0]:
+            raise ValueError("Ranking and label batch sizes differ")
+        if ranks.numel() and int(ranks.min()) < 1:
+            raise ValueError("Ranks must be one-based positive integers")
+        k = top.shape[1]
         self.samples += labels.numel()
         self.reciprocal_rank += (1.0 / ranks.float()).sum().item()
         for cutoff, recall_attr, ndcg_attr in (
@@ -108,6 +122,15 @@ class PromptUsageAccumulator:
             mask = ~torch.eye(q.shape[0], dtype=torch.bool)
             self.query_pair_cosine_sum += cosine[mask].sum().item()
             self.query_pair_cosine_count += int(mask.sum().item())
+
+    def merge(self, other: "PromptUsageAccumulator") -> None:
+        if self.pool_size != other.pool_size or self.top_k != other.top_k:
+            raise ValueError("Prompt usage accumulators have incompatible shapes")
+        self.counts += other.counts
+        self.combinations.update(other.combinations)
+        self.combination_sets.update(other.combination_sets)
+        self.query_pair_cosine_sum += other.query_pair_cosine_sum
+        self.query_pair_cosine_count += other.query_pair_cosine_count
 
     @torch.no_grad()
     def compute(self, prompt_keys: torch.Tensor) -> dict:

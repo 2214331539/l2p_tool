@@ -8,6 +8,7 @@ import os
 import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -15,8 +16,7 @@ import torch
 from torch.utils.data import Dataset
 
 
-STAGES = ("base", "task1", "task2", "task3")
-STAGE_DIR = {"base": "train", "task1": "task1", "task2": "task2", "task3": "task3"}
+STAGES = ("base", "task1", "task2", "task3", "task4")
 
 
 def normalize_name(value: object) -> str:
@@ -87,18 +87,49 @@ def _stage_paths(toolhcl_root: str | os.PathLike[str], stage: str) -> dict[str, 
     if stage not in STAGES:
         raise KeyError(f"Unknown stage {stage!r}; expected one of {STAGES}")
     root = Path(toolhcl_root).resolve()
-    data = (root / "data").resolve()
-    sub = STAGE_DIR[stage]
+    data = (root / "data").resolve() if (root / "data").exists() else root
+    stage_candidates = (
+        ("train", "base") if stage == "base" and (root / "data").exists()
+        else ("base", "train") if stage == "base"
+        else (stage,)
+    )
+    sub = next(
+        (
+            candidate
+            for candidate in stage_candidates
+            if (data / candidate / "raw" / "retrieval_train.json").exists()
+        ),
+        None,
+    )
+    if sub is None:
+        raise FileNotFoundError(
+            f"Could not find raw retrieval files for {stage} under {data}; "
+            f"tried {stage_candidates}"
+        )
+    stage_root = data / sub
     paths = {
-        "train": data / sub / "raw" / "retrieval_train.json",
-        "eval": data / sub / "raw" / "retrieval_eval.json",
-        "m_global": data / sub / "clusters" / "m_global.pt",
-        "tool_to_l2": data / sub / "clusters" / "tool_to_l2.pt",
+        "train": stage_root / "raw" / "retrieval_train.json",
+        "eval": stage_root / "raw" / "retrieval_eval.json",
+        "m_global": stage_root / "clusters" / "m_global.pt",
+        "tool_to_l2": stage_root / "clusters" / "tool_to_l2.pt",
     }
+    if not paths["m_global"].exists():
+        paths["m_global"] = stage_root / "raw" / "m_global.pt"
+    if not paths["tool_to_l2"].exists():
+        paths["tool_to_l2"] = stage_root / "raw" / "tool_to_l2.pt"
     if stage == "base":
-        paths["tools"] = data / "train" / "raw" / "train_tools_with_id.json"
+        tool_candidates = (
+            stage_root / "raw" / "train_tools_with_id.json",
+            stage_root / "raw" / "base_tools_with_id.json",
+        )
     else:
-        paths["tools"] = data / stage / "clusters" / f"{stage}_tools_with_id.json"
+        tool_candidates = (
+            stage_root / "clusters" / f"{stage}_tools_with_id.json",
+            stage_root / "clusters" / f"toolret_{stage}_tools_with_id.json",
+            stage_root / "raw" / f"{stage}_tools_with_id.json",
+            stage_root / "raw" / f"toolret_{stage}_tools_with_id.json",
+        )
+    paths["tools"] = next((path for path in tool_candidates if path.exists()), tool_candidates[0])
     for kind, path in paths.items():
         if not path.exists():
             raise FileNotFoundError(f"Missing ToolHCL {kind} file for {stage}: {path}")
@@ -198,15 +229,23 @@ def parse_split(
             counters["empty_target"] += 1
         if not query or not target:
             continue
-        match = re.match(r"<<(.+?)&&(.+?)>>", target)
-        if not match:
-            counters["malformed_target"] += 1
-            continue
-        key = normalize_name(f"{match.group(2).strip()}for{match.group(1).strip()}")
-        if key not in mapping:
-            counters["unmapped_target"] += 1
-            continue
-        label = int(mapping[key])
+        explicit_label = item.get("target_tool_id")
+        if isinstance(explicit_label, str) and explicit_label.strip().isdigit():
+            explicit_label = int(explicit_label.strip())
+        if isinstance(explicit_label, int) and not isinstance(explicit_label, bool):
+            # Transaction exports an authoritative global ID. Prefer it over
+            # name lookup, which is ambiguous for colliding normalized names.
+            label = int(explicit_label)
+        else:
+            match = re.match(r"<<(.+?)&&(.+?)>>", target)
+            if not match:
+                counters["malformed_target"] += 1
+                continue
+            key = normalize_name(f"{match.group(2).strip()}for{match.group(1).strip()}")
+            if key not in mapping:
+                counters["unmapped_target"] += 1
+                continue
+            label = int(mapping[key])
         if not 0 <= label < visible_tools:
             counters["out_of_range_target"] += 1
             continue
@@ -233,6 +272,7 @@ def parse_split(
     return samples, stats
 
 
+@lru_cache(maxsize=None)
 def load_stage_data(toolhcl_root: str | os.PathLike[str], stage: str) -> StageData:
     paths = _stage_paths(toolhcl_root, stage)
     # The authoritative classifier dimension is the first axis of ToolHCL's

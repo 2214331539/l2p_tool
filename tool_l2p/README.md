@@ -1,6 +1,6 @@
-# Tool-L2P Faithful CLFixed Oneepoch
+# Tool-L2P ToolBench Baseline V1
 
-This package contains the retained ToolHCL L2P comparison implementation.
+This package contains the retained ToolBench L2P comparison implementation.
 Historical light, early, DSI publish, StageCE, and stabilized variants have
 been removed from this workspace.
 
@@ -29,7 +29,6 @@ been removed from this workspace.
 ## Run
 
 ```bash
-cd /home/PTF/ScienceSpace/ToolHCL/Tool-l2p/l2p
 python -m tool_l2p.experiment create-run \
   --config tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json
 tool_l2p/scripts/run_tool_l2p_faithful.sh <run_dir>

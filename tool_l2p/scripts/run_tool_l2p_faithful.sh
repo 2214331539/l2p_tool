@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="/home/PTF/ScienceSpace/ToolHCL/Tool-l2p/l2p"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CONFIG="${TOOL_L2P_CONFIG:-$REPO_ROOT/tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json}"
 ENTRY_MODULE="tool_l2p.experiment"
 ENTRY_SCRIPT="$REPO_ROOT/tool_l2p/run_experiment.py"
-PYTHON="/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/.venv/bin/python"
+PYTHON="${PYTHON_BIN:-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/.venv/bin/python}"
 ACCELERATE=("$PYTHON" -m accelerate.commands.launch)
 GPUS="${TOOL_L2P_FAITHFUL_GPUS:-1,3}"
 RUN_DIR="${1:-}"

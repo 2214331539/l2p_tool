@@ -1,6 +1,6 @@
-# Tool-L2P CLFixed Oneepoch
+# Tool-L2P ToolBench Baseline V1
 
-This repository now keeps only the ToolHCL comparison version named
+This branch keeps only the ToolBench baseline V1 protocol named
 `Tool-L2P-Faithful-CLFixed` with the one-epoch reproduction configuration.
 
 ## Code Layout
@@ -12,9 +12,9 @@ This repository now keeps only the ToolHCL comparison version named
 - `tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json`: the retained CLFixed oneepoch config.
 - `tool_l2p/scripts/run_tool_l2p_faithful.sh`: full launch script for data audit, smoke, train-all, evaluate-all, finalize, and audit.
 
-## Retained Experiment
+## Retained ToolBench Experiment
 
-The retained version is the completed CLFixed oneepoch run:
+The retained version is the completed ToolBench CLFixed oneepoch run:
 
 ```text
 Tool-L2P-Faithful-CLFixed
@@ -47,11 +47,13 @@ Then run the full pipeline:
 tool_l2p/scripts/run_tool_l2p_faithful.sh <run_dir>
 ```
 
-The script uses `/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/.venv/bin/python` and
-defaults to `CUDA_VISIBLE_DEVICES=1,3`. Override GPUs with:
+The script defaults to
+`/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/.venv/bin/python` and
+`CUDA_VISIBLE_DEVICES=1,3`. Override them with:
 
 ```bash
-TOOL_L2P_FAITHFUL_GPUS=0,1 tool_l2p/scripts/run_tool_l2p_faithful.sh <run_dir>
+PYTHON_BIN=/path/to/python TOOL_L2P_FAITHFUL_GPUS=0,1 \
+  tool_l2p/scripts/run_tool_l2p_faithful.sh <run_dir>
 ```
 
 ## Data Requirements

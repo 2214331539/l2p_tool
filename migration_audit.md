@@ -1,7 +1,7 @@
-# Tool-L2P CLFixed Oneepoch Migration Audit
+# Tool-L2P Toolret Branch Audit
 
-Only the `Tool-L2P-Faithful-CLFixed` oneepoch reproduction path is retained in
-this repository.
+Only the `Tool-L2P-Fair-QueryDisjoint-OneEpoch` Toolret reproduction path is
+exposed by this branch.
 
 Retained source:
 
@@ -10,8 +10,8 @@ Retained source:
 - `tool_l2p/metrics.py`
 - `tool_l2p/experiment.py`
 - `tool_l2p/run_experiment.py`
-- `tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json`
-- `tool_l2p/scripts/run_tool_l2p_faithful.sh`
-- `tool_l2p/scripts/audit_tool_l2p_faithful.py`
+- seed 42/43/44 query-disjoint configs
+- single-run and multi-seed launch scripts
 
-Retained experiment data is stored under `/data/ptf/l2p`.
+Retained experiment data is stored under `/data/ptf/l2p/fair_runs` and
+`/data/ptf/l2p/fair_artifacts`.

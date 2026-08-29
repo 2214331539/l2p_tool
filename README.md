@@ -1,7 +1,7 @@
-# Tool-L2P CLFixed Oneepoch
+# Tool-L2P Toolret Multi-Seed Baseline
 
-This repository now keeps only the ToolHCL comparison version named
-`Tool-L2P-Faithful-CLFixed` with the one-epoch reproduction configuration.
+This branch keeps only the Toolret Transaction query-disjoint L2P protocol
+named `Tool-L2P-Fair-QueryDisjoint-OneEpoch`.
 
 ## Code Layout
 
@@ -9,27 +9,31 @@ This repository now keeps only the ToolHCL comparison version named
 - `tool_l2p/model.py`: frozen LLaMA backbone, prompt keys, prompt embeddings, top-k prompt selection, prompted LLaMA forward, and global classifier.
 - `tool_l2p/metrics.py`: Recall@1/3/5, NDCG@1/3/5, MRR, prompt-usage diagnostics, and continual-learning summaries.
 - `tool_l2p/experiment.py`: create-run, data audit, smoke test, training, evaluation, and finalization CLI.
-- `tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json`: the retained CLFixed oneepoch config.
-- `tool_l2p/scripts/run_tool_l2p_faithful.sh`: full launch script for data audit, smoke, train-all, evaluate-all, finalize, and audit.
+- `tool_l2p/configs/tool_l2p_transaction_fair_query_disjoint_oneepoch.json`: seed 42 configuration.
+- `tool_l2p/configs/tool_l2p_transaction_fair_query_disjoint_oneepoch_seed43_single_gpu.json`: seed 43 configuration.
+- `tool_l2p/configs/tool_l2p_transaction_fair_query_disjoint_oneepoch_seed44_single_gpu.json`: seed 44 configuration.
+- `tool_l2p/scripts/run_transaction_fair_query_disjoint_oneepoch.sh`: one-run launcher.
+- `tool_l2p/scripts/run_transaction_fair_query_disjoint_multiseed.sh`: sequential seed 42/43/44 launcher.
 
 ## Retained Experiment
 
-The retained version is the completed CLFixed oneepoch run:
+The retained protocol is:
 
 ```text
-Tool-L2P-Faithful-CLFixed
-training_ce_scope=global_visible
-incremental_replay_strategy=balanced_previous_stage_train
+Tool-L2P-Fair-QueryDisjoint-OneEpoch
+training_ce_scope=current_stage
+incremental_replay_strategy=none
 checkpoint_selection_scope=seen_validation_weighted
-filter_eval_train_query_overlap=true
-epochs=1 for base/task1/task2/task3
+filter_eval_train_query_overlap=false
+epochs=1 for base/task1/task2/task3/task4
+seeds=42,43,44
 ```
 
 Outputs and checkpoints are managed under `/data/ptf/l2p`:
 
 ```text
-/data/ptf/l2p/runs/tool_l2p_faithful_cl_fixed_oneepoch_seed42_20260718_031851
-/data/ptf/l2p/artifacts/tool_l2p_faithful_cl_fixed_oneepoch_seed42_20260718_031851
+/data/ptf/l2p/fair_runs
+/data/ptf/l2p/fair_artifacts
 ```
 
 ## Run
@@ -37,36 +41,22 @@ Outputs and checkpoints are managed under `/data/ptf/l2p`:
 From this repository root:
 
 ```bash
-python -m tool_l2p.experiment create-run \
-  --config tool_l2p/configs/tool_l2p_faithful_cl_fixed_oneepoch.json
+tool_l2p/scripts/run_transaction_fair_query_disjoint_multiseed.sh
 ```
 
-Then run the full pipeline:
+Run one seed by selecting its config and GPU list:
 
 ```bash
-tool_l2p/scripts/run_tool_l2p_faithful.sh <run_dir>
-```
-
-The script uses `/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/.venv/bin/python` and
-defaults to `CUDA_VISIBLE_DEVICES=1,3`. Override GPUs with:
-
-```bash
-TOOL_L2P_FAITHFUL_GPUS=0,1 tool_l2p/scripts/run_tool_l2p_faithful.sh <run_dir>
+TOOL_L2P_CONFIG=tool_l2p/configs/tool_l2p_transaction_fair_query_disjoint_oneepoch_seed43_single_gpu.json \
+TOOL_L2P_GPUS=0 tool_l2p/scripts/run_transaction_fair_query_disjoint_oneepoch.sh
 ```
 
 ## Data Requirements
 
-The run reads ToolHCL retrieval data from:
+The run reads globally query-disjoint Toolret Transaction data from:
 
 ```text
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/base/raw/retrieval_train.json
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/base/raw/retrieval_eval.json
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/task1/raw/retrieval_train.json
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/task1/raw/retrieval_eval.json
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/task2/raw/retrieval_train.json
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/task2/raw/retrieval_eval.json
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/task3/raw/retrieval_train.json
-/home/PTF/ScienceSpace/ToolHCL/ToolHCHL/data/task3/raw/retrieval_eval.json
+/data/ptf/coda/fair_data/transaction_global_query_disjoint
 ```
 
 The frozen LLaMA backbone is expected at `/data/ptf/models_hf/Meta-Llama-3-8B`.
